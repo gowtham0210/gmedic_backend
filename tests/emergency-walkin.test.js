@@ -3,17 +3,12 @@
 // database to have hospital HSP2, doctor DOC101 (cloned as a clean test doctor DOCT1), receptionist USR901 and
 // doctor login USR902, as the demo data does. DOC101's own appointments are left alone and checked at the end.
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const { execFileSync, spawn } = require('child_process');
-const { DatabaseSync } = require('node:sqlite');
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gmedic-test-'));
-const dbFile = path.join(tmp, 'test.sqlite');
-const source = new DatabaseSync(path.join(__dirname, '..', 'data', 'gmedic.sqlite'), { readOnly: true });
-source.exec(`VACUUM INTO '${dbFile.split(path.sep).join('/')}'`);
-source.close();
-process.env.DB_FILE = dbFile;
+// A brand-new throwaway database (schema from the migrations + small fake demo data), never the working one.
+const testDb = require('./helpers/testDb');
+const dbFile = testDb.create('gmedic-test-');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -72,6 +67,7 @@ const clone = async (table, from, over) => {
 
 test('setup: migrations are current and a clean test doctor and day are built', async () => {
   await migrate();
+  await testDb.seedFixture(db);
   original = JSON.stringify(await db.query('SELECT * FROM appointments ORDER BY id'));
   originalTokens = JSON.stringify(await db.query('SELECT * FROM tokens ORDER BY id'));
   // The working database may already have a limit or notes set from the earlier design; a fresh hospital has none. Start clean.
@@ -595,4 +591,4 @@ test('existing records from before the walk-in work are unchanged', async () => 
   assert.equal(kinds(nowTokens), kinds(JSON.parse(originalTokens)), 'earlier tokens keep their kind (normal stay normal, an earlier walk-in stays an emergency token)');
 });
 
-test.after(() => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* temp files only */ } });
+test.after(() => { try { fs.rmSync(path.dirname(dbFile), { recursive: true, force: true }); } catch { /* temp files only */ } });

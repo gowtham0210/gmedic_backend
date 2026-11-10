@@ -2,16 +2,11 @@
 // They run on a throwaway COPY of data/gmedic.sqlite (the working database is never written) and need hospital HSP2,
 // doctor DOC101 (cloned as clean test doctors DOCQ1 and DOCQ2) and receptionist USR901, as the demo data does.
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
-const { DatabaseSync } = require('node:sqlite');
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gmedic-livetoken-'));
-const dbFile = path.join(tmp, 'test.sqlite');
-const source = new DatabaseSync(path.join(__dirname, '..', 'data', 'gmedic.sqlite'), { readOnly: true });
-source.exec(`VACUUM INTO '${dbFile.split(path.sep).join('/')}'`);
-source.close();
-process.env.DB_FILE = dbFile;
+// A brand-new throwaway database (schema from the migrations + small fake demo data), never the working one.
+const testDb = require('./helpers/testDb');
+const dbFile = testDb.create('gmedic-livetoken-');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -80,6 +75,7 @@ let t1; // doctor D1, tomorrow
 
 test('setup: clean test doctors with all-day hours today and tomorrow, and two patient accounts', async () => {
   await migrate();
+  await testDb.seedFixture(db);
   for (const [id, n] of [[D1, 1], [D2, 2]]) {
     await clone('doctors', 'DOC101', { id, name: `Dr. Queue ${n}`, registration_number: `TEST-LIVE-${n}`, department_id: null, emergency_on_call: 0, availability: 'present' });
     for (const d of [today, tomorrow]) {
@@ -277,3 +273,5 @@ test('a closed appointment has no current token', async () => {
   await db.query("UPDATE appointments SET status = 'cancelled' WHERE id = ?", [a3.id]);
   assert.equal((await patientBooking.appointment(p1, a3.id)).appointment.currentToken, null);
 });
+
+test.after(() => { try { fs.rmSync(path.dirname(dbFile), { recursive: true, force: true }); } catch { /* temp files only */ } });

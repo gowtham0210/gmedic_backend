@@ -2,16 +2,11 @@
 // They run on a throwaway COPY of data/gmedic.sqlite (the working database is never written) and need hospital HSP2, doctor DOC101
 // (cloned as a clean test doctor DOCS1), and receptionist USR901, as the demo data does.
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
-const { DatabaseSync } = require('node:sqlite');
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gmedic-sched-'));
-const dbFile = path.join(tmp, 'test.sqlite');
-const source = new DatabaseSync(path.join(__dirname, '..', 'data', 'gmedic.sqlite'), { readOnly: true });
-source.exec(`VACUUM INTO '${dbFile.split(path.sep).join('/')}'`);
-source.close();
-process.env.DB_FILE = dbFile;
+// A brand-new throwaway database (schema from the migrations + small fake demo data), never the working one.
+const testDb = require('./helpers/testDb');
+const dbFile = testDb.create('gmedic-sched-');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -51,6 +46,7 @@ let first;
 
 test('setup: a clean test doctor with no hours, and a snapshot of every existing appointment and token', async () => {
   await migrate();
+  await testDb.seedFixture(db);
   const row = await db.one('SELECT * FROM doctors WHERE id = ?', ['DOC101']);
   const r = { ...row, id: DOC, name: 'Dr. Schedule Test', registration_number: 'TEST-SCHED-1', department_id: null, availability: 'present' };
   const cols = Object.keys(r);
@@ -282,4 +278,4 @@ test('appointments and tokens that existed before are exactly as they were', asy
   assert.equal(JSON.stringify(strip(tokensNow.filter((t) => keepTokens.has(t.id)))), JSON.stringify(strip(tokensBefore)), 'every earlier token is untouched');
 });
 
-test.after(() => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* temp files only */ } });
+test.after(() => { try { fs.rmSync(path.dirname(dbFile), { recursive: true, force: true }); } catch { /* temp files only */ } });

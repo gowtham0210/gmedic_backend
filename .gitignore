@@ -11,3 +11,4 @@ storage/
 data/backup/
 .DS_Store
 .claude/
+data/backups/

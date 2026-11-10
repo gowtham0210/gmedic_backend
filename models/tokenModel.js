@@ -7,6 +7,7 @@ const db = require('../db');
 const { contains } = require('../utils/like');
 const { badRequest } = require('../utils/http');
 const bookingCore = require('../services/bookingCore');
+const { instant } = require('../services/patient/common');
 
 const STATUSES = ['waiting', 'called', 'in_consultation', 'completed', 'cancelled', 'skipped'];
 
@@ -26,9 +27,11 @@ const formatCode = bookingCore.tokenCode;
 
 const SELECT = `
   SELECT t.*, d.name AS doctor_name, d.specialization,
-         a.appt_time AS time, a.status AS appointment_status, a.payment_status, a.fee, a.is_emergency, p.name AS patient_name
+         a.appt_time AS time, a.status AS appointment_status, a.payment_status, a.fee, a.is_emergency, p.name AS patient_name,
+         a.emergency_walkin, a.triage_priority, a.triaged_at, a.emergency_reason, a.created_at AS registered_at, hs.timezone AS hospital_timezone
   FROM tokens t
   JOIN doctors d ON d.id = t.doctor_id
+  JOIN hospitals hs ON hs.id = t.hospital_id
   LEFT JOIN appointments a ON a.id = t.appointment_id
   LEFT JOIN patients p ON p.id = a.patient_id`;
 
@@ -44,8 +47,18 @@ function fromRow(row) {
     date: row.token_date,
     number: row.number,
     code: row.code,
-    // Emergency walk-ins are called before everyone else (bookingCore.queueOrder).
+    // Emergencies over a full slot (migration 032, history) are called before everyone else (bookingCore.queueOrder).
     emergency: !!row.is_emergency,
+    // An emergency walk-in (migration 034): separate E001... token, no slot, called by clinical triage (bookingCore.sortQueue).
+    walkIn: !!row.emergency_walkin,
+    kind: row.token_kind || 'NORMAL',
+    triage: row.emergency_walkin ? row.triage_priority || null : null,
+    awaitingTriage: !!row.emergency_walkin && !row.triage_priority,
+    triagedAt: db.iso(row.triaged_at),
+    emergencyReason: row.emergency_walkin || row.is_emergency ? row.emergency_reason || null : null,
+    registeredAt: row.emergency_walkin ? db.iso(row.registered_at) : null,
+    // When the patient started waiting: a walk-in from registration, a normal appointment from its slot (used to rank and to show the wait).
+    arrivedAt: row.emergency_walkin ? new Date(db.iso(row.registered_at)).getTime() : instant(row.token_date, row.time || '00:00', row.hospital_timezone),
     status: row.status,
     // Lets screens offer only the moves updateStatus() will accept.
     nextStatuses: TRANSITIONS[row.status] || [],
@@ -127,16 +140,43 @@ async function updateStatus(hospitalId, id, status, { skipTransitionCheck = fals
 
   const now = 'CURRENT_TIMESTAMP';
   let extra = '';
+  // One patient at a time per doctor per day: checked in the same transaction as the write, so the doctor's
+  // queue and the receptionist's token screen follow the same rule and two requests can't both win.
   if (status === 'waiting') extra = ', called_at = NULL, completed_at = NULL, skipped_at = NULL';
   if (status === 'called') extra = `, called_at = ${now}, completed_at = NULL`;
   if (status === 'in_consultation') extra = `, called_at = COALESCE(called_at, ${now})`;
   if (status === 'completed') extra = `, called_at = COALESCE(called_at, ${now}), completed_at = ${now}`;
   if (status === 'cancelled') extra = `, cancelled_at = ${now}`;
   if (status === 'skipped') extra = `, skipped_at = ${now}`;
-  const res = await db.query(`UPDATE tokens SET status = ?${extra} WHERE hospital_id = ? AND id = ?`, [status, hospitalId, id]);
+  const res = await db.tx(async (conn) => {
+    if (status === 'in_consultation') {
+      const busy = await conn.one(
+        "SELECT t.code, p.name AS patient_name FROM tokens t LEFT JOIN appointments a ON a.id = t.appointment_id LEFT JOIN patients p ON p.id = a.patient_id WHERE t.doctor_id = ? AND t.token_date = ? AND t.status = 'in_consultation' AND t.id <> ?",
+        [current.doctorId, current.date, id]
+      );
+      if (busy) throw badRequest(`${busy.code}${busy.patient_name ? ` (${busy.patient_name})` : ''} is still in consultation. Complete it before starting another patient.`);
+    }
+    return conn.query(`UPDATE tokens SET status = ?${extra} WHERE hospital_id = ? AND id = ?`, [status, hospitalId, id]);
+  });
   if (!res.affectedRows) return null;
   return findById(hospitalId, id);
 }
 
-module.exports = { STATUSES, TRANSITIONS, formatCode, query, summarize, findById, activeForAppointment, create, updateStatus, fromRow };
+// The token a doctor is attending on a date, for the patient app's "Now serving". Only `in_consultation` counts:
+// `called` means the patient was summoned, not that the doctor has started. Returns { code, number } or null.
+// If data ever holds more than one in_consultation token for the doctor and day (rows from before the guard in
+// updateStatus), no single token is the right answer, so it returns null rather than picking one.
+async function currentServing(doctorId, date) {
+  const rows = await db.query(
+    "SELECT code, number FROM tokens WHERE doctor_id = ? AND token_date = ? AND status = 'in_consultation' ORDER BY id LIMIT 2",
+    [doctorId, date]
+  );
+  if (rows.length > 1) {
+    console.warn(`tokenModel.currentServing: more than one token in consultation for doctor ${doctorId} on ${date}; showing none.`);
+    return null;
+  }
+  return rows[0] ? { code: rows[0].code, number: rows[0].number } : null;
+}
+
+module.exports = { STATUSES, TRANSITIONS, formatCode, query, summarize, findById, activeForAppointment, create, updateStatus, currentServing, fromRow };
 // (searches escape LIKE wildcards)

@@ -76,7 +76,8 @@ jobs:
         run: echo "COMPOSE_B64=$(base64 -w0 deploy/docker-compose.prod.yml)" >> "$GITHUB_ENV"
 
       - name: Back up the database, pull and restart the container
-        uses: appleboy/ssh-action@v1.2.0
+        # Pinned to a commit: this third-party step receives the VPS key.
+        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
         env:
           IMAGE_TAG: ${{ github.sha }}
           GHCR_USER: ${{ github.actor }}
@@ -109,8 +110,9 @@ jobs:
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
             export IMAGE_TAG
             docker compose -f docker-compose.prod.yml pull
+            # Apply any new database migrations with the NEW image before it starts serving (each one runs
+            # once; the rest are skipped). If one fails, set -e stops here and the old container keeps running.
+            docker compose -f docker-compose.prod.yml run --rm --no-deps gmedic-web node db/migrate.js
             docker compose -f docker-compose.prod.yml up -d --remove-orphans --wait --wait-timeout 120
-            # Apply any new database migrations (each one runs once; the rest are skipped).
-            docker exec gmedic-web node db/migrate.js
             docker logout ghcr.io
             docker image prune -f

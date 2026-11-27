@@ -26,10 +26,12 @@ const { DatabaseSync } = nodeRequire('node:sqlite');
 
 fs.mkdirSync(path.dirname(config.dbFile), { recursive: true });
 const database = new DatabaseSync(config.dbFile);
+// Wait for another connection's write instead of failing at once (the app and a script can share the file).
+// Set first: `next build` opens a brand-new file from several workers at once, and the switch to WAL
+// below takes a lock the others must wait for.
+database.exec('PRAGMA busy_timeout = 5000');
 database.exec('PRAGMA foreign_keys = ON');
 database.exec('PRAGMA journal_mode = WAL');
-// Wait for another connection's write instead of failing at once (the app and a script can share the file).
-database.exec('PRAGMA busy_timeout = 5000');
 
 const RETURNS_ROWS = /^\s*(SELECT|WITH|PRAGMA|EXPLAIN)/i;
 const stmtCache = new Map();

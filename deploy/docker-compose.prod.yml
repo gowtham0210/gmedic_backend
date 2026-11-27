@@ -1,0 +1,33 @@
+# Production stack on the VPS, in /opt/gmedic. The deploy workflow copies this file there and
+# runs it with IMAGE_TAG set; secrets come from /opt/gmedic/.env.prod (never committed).
+#
+# The container joins the yercaud project's network, whose nginx container (the only one
+# publishing ports 80/443) routes gmedic.deepwebstudio.dev here and issues its certificate.
+# Its server block is deploy/nginx/gmedic.conf, installed in /opt/yercaud/nginx/user_conf.d/.
+services:
+  gmedic-web:
+    image: ghcr.io/gowtham0210/gmedic-web:${IMAGE_TAG:-latest}
+    container_name: gmedic-web
+    restart: unless-stopped
+    networks:
+      - yercaud_default
+    env_file:
+      - .env.prod
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DB_FILE: /data/gmedic.sqlite
+      UPLOAD_DIR: /data/uploads
+      SECURE_COOKIES: "true"
+      TRUST_PROXY: "true"
+    volumes:
+      - gmedic_data:/data
+
+networks:
+  yercaud_default:
+    external: true
+
+volumes:
+  # A fixed name, so backups and one-off commands can find it as `gmedic_data`.
+  gmedic_data:
+    name: gmedic_data

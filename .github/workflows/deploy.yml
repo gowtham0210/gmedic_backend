@@ -1,0 +1,116 @@
+name: Test and deploy
+
+# Pull requests run the tests. Pushes to main also build the Docker image, push it to GHCR and
+# deploy it to the VPS over SSH, where the container joins the yercaud project's shared nginx
+# (see deploy/docker-compose.prod.yml and deploy/nginx/gmedic.conf).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: {}
+
+# Never run two deploys at once; a newer push waits for the running one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/gowtham0210/gmedic-web
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  build:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://gmedic.deepwebstudio.dev
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # The compose file travels inside the one SSH session (as base64 in an env var): a second
+      # connection right after the first, as a separate scp step would open, has been timing
+      # out against this VPS.
+      - name: Encode the compose file
+        run: echo "COMPOSE_B64=$(base64 -w0 deploy/docker-compose.prod.yml)" >> "$GITHUB_ENV"
+
+      - name: Back up the database, pull and restart the container
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          envs: COMPOSE_B64,IMAGE_TAG,GHCR_USER,GHCR_TOKEN
+          command_timeout: 15m
+          script: |
+            set -eu
+            cd /opt/gmedic
+            echo "$COMPOSE_B64" | base64 -d > docker-compose.prod.yml
+
+            # A safe copy of the live database before every deploy (SQLite's own backup, so a
+            # write in progress cannot corrupt it). The newest 14 are kept.
+            mkdir -p backups
+            if docker ps --format '{{.Names}}' | grep -qx gmedic-web; then
+              docker exec gmedic-web rm -f /data/pre-deploy.sqlite
+              docker exec gmedic-web node -e "const {DatabaseSync}=require('node:sqlite');new DatabaseSync('/data/gmedic.sqlite').exec(\"VACUUM INTO '/data/pre-deploy.sqlite'\")"
+              docker cp gmedic-web:/data/pre-deploy.sqlite "backups/gmedic-$(date -u +%Y%m%d-%H%M%S).sqlite"
+              docker exec gmedic-web rm -f /data/pre-deploy.sqlite
+              ls -1t backups/gmedic-*.sqlite | tail -n +15 | xargs -r rm -f
+            fi
+
+            # A registry login of this app's own, so the other apps' logins on this server stay as they are.
+            export DOCKER_CONFIG=/opt/gmedic/.docker
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            export IMAGE_TAG
+            docker compose -f docker-compose.prod.yml pull
+            docker compose -f docker-compose.prod.yml up -d --remove-orphans --wait --wait-timeout 120
+            # Apply any new database migrations (each one runs once; the rest are skipped).
+            docker exec gmedic-web node db/migrate.js
+            docker logout ghcr.io
+            docker image prune -f
